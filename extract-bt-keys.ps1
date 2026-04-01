@@ -18,9 +18,22 @@
 
 $ErrorActionPreference = "Stop"
 
+$currentIdentity = [Security.Principal.WindowsIdentity]::GetCurrent()
+if ($currentIdentity.User.Value -ne 'S-1-5-18') {
+    Write-Host "ERROR: This script must run as SYSTEM, not just Administrator." -ForegroundColor Red
+    Write-Host "Current user: $($currentIdentity.Name)"
+    Write-Host ""
+    Write-Host "Run with: PsExec.exe -s -i powershell.exe -ExecutionPolicy Bypass -File extract-bt-keys.ps1"
+    exit 1
+}
+
 function Format-Mac {
     param([string]$raw)
     # raw: "aabbccddeeff"  ->  "AA:BB:CC:DD:EE:FF"
+    if ($raw -notmatch '^[0-9A-Fa-f]{12}$') {
+        Write-Warning "Format-Mac: unexpected input '$raw' (not 12 hex chars); returning as-is"
+        return $raw
+    }
     $upper = $raw.ToUpper()
     return ($upper -split '(?<=\G.{2})(?=.)') -join ':'
 }
@@ -34,6 +47,9 @@ function Format-KeyHex {
 function Convert-ERandToDecimal {
     param([byte[]]$bytes)
     # 8-byte little-endian array -> UInt64 decimal string
+    if ($bytes.Length -ne 8) {
+        throw "Convert-ERandToDecimal: expected 8 bytes, got $($bytes.Length)"
+    }
     return [BitConverter]::ToUInt64($bytes, 0).ToString()
 }
 
@@ -67,7 +83,7 @@ foreach ($adapterKey in $adapterKeys) {
         $deviceMacRaw = $deviceKey.PSChildName
         $deviceMac = Format-Mac $deviceMacRaw
 
-        $props = Get-ItemProperty -Path $deviceKey.PSPath -ErrorAction SilentlyContinue
+        $props = Get-ItemProperty -Path $deviceKey.PSPath
 
         # BLE devices have an LTK value; classic BR/EDR devices do not
         if ($null -eq $props.LTK) {
@@ -76,7 +92,7 @@ foreach ($adapterKey in $adapterKeys) {
 
         $ltk      = Format-KeyHex $props.LTK
         $erandRaw = $props.ERand
-        $ediv     = $props.EDIV
+        $ediv     = if ($null -ne $props.EDIV) { $props.EDIV } else { 0 }
         $keyLen   = $props.KeyLength
         $irkRaw   = $props.IRK
         $csrkRaw  = $props.CSRK
@@ -113,7 +129,10 @@ foreach ($adapterKey in $adapterKeys) {
     }
 }
 
-if (-not $foundAny) {
+if ($foundAny) {
+    Write-Host ""
+    Write-Host "Copy the block(s) above and transfer to your Linux system."
+} else {
     Write-Host ""
     Write-Host "No BLE devices with pairing keys were found."
     Write-Host ""
@@ -123,6 +142,3 @@ if (-not $foundAny) {
     Write-Host "     Run via PsExec to gain SYSTEM privileges:"
     Write-Host "       PsExec.exe -s -i powershell.exe -ExecutionPolicy Bypass -File extract-bt-keys.ps1"
 }
-
-Write-Host ""
-Write-Host "Copy the block(s) above and transfer to your Linux system."
