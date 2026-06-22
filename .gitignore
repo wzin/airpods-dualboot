@@ -12,3 +12,8 @@ desktop.ini
 
 # Specs/plans (dev-only)
 docs/superpowers/
+
+# Extracted pairing-key material — secrets, never commit
+keys.txt
+*.reg
+bt-keys-output.txt

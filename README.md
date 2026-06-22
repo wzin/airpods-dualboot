@@ -85,6 +85,31 @@ Copy the block(s) above and transfer to your Linux system.
 
 Copy the entire block (including the `=== BT KEYS` and `=== END ===` lines) to your Linux machine. Save it to a file, paste it into a terminal, or send it over SSH — any method works.
 
+#### Alternatives to PsExec
+
+If you don't have PsExec, `run-extract-as-system.ps1` does the same thing via a one-shot SYSTEM Scheduled Task. From an **elevated** PowerShell:
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass -Force
+.\run-extract-as-system.ps1
+```
+
+It writes the same `=== BT KEYS ===` blocks to `bt-keys-output.txt`.
+
+You can also export the registry subtree directly and parse it on Linux with `parse-reg-export.py`. The export **must run as SYSTEM** — `reg export` (or regedit) run as a normal Administrator silently skips the ACL-protected `Keys` branch and produces a `.reg` with no key material. From a SYSTEM shell (e.g. `PsExec64.exe -s -i cmd.exe`):
+
+```cmd
+reg export "HKLM\SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Keys" C:\btkeys.reg
+```
+
+Then on Linux, pipe it straight into the importer:
+
+```bash
+./parse-reg-export.py btkeys.reg | sudo ./import-bt-keys.sh
+```
+
+`parse-reg-export.py` handles the UTF-16 encoding, multi-line hex values, and both registry layouts (per-device subkeys and flat LTK-on-adapter values), and errors out clearly if the `Keys` subtree is missing.
+
 ### Step 4 — Import the keys on Linux
 
 Boot back into Linux. Run the import script as root.
