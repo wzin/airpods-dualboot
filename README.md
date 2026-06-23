@@ -28,8 +28,24 @@ Two scripts handle this:
 ## Tested with
 
 - AirPods 3 on Fedora 43 + Windows 11
+- AirPods Pro on Fedora 43 + Windows 11 (bonded over Bluetooth Classic / BR/EDR)
 
-The scripts should work with **any BLE device** and **any Linux distro that uses BlueZ** (Ubuntu, Arch, Debian, openSUSE, etc.).
+The scripts handle both **BLE** devices (which bond with a long-term key) and
+**Bluetooth Classic / BR/EDR** devices like AirPods and most headsets (which
+bond with a link key), and work on **any Linux distro that uses BlueZ**
+(Ubuntu, Arch, Debian, openSUSE, etc.). The import script detects which kind of
+key the device uses and patches the right section automatically.
+
+> ### ⚠️ AirPods: the key must be *current*
+>
+> AirPods keep only **one** Bluetooth-Classic bond for a given adapter, and
+> they readily evict it (e.g. after syncing with an iPhone/iCloud). The
+> key-copy trick only works while the AirPods still hold the exact key stored
+> in the Windows registry. In practice: **pair on Windows last, extract the key
+> immediately, then import it on Linux and connect — without re-pairing.** If
+> the key in the registry has gone stale, Linux will present it, the AirPods
+> will reject it and fall back to a (failing) fresh pairing. Re-pair on Windows
+> to mint a new shared key and try again.
 
 ---
 
@@ -188,7 +204,16 @@ HKLM\SYSTEM\CurrentControlSet\Services\BTHPORT\Parameters\Keys\<adapter_mac>\<de
 /var/lib/bluetooth/<adapter_mac>/<device_mac>/info
 ```
 
-The import script patches these INI sections inside the `info` file:
+For **Bluetooth Classic / BR/EDR** devices (AirPods, headsets), the same
+registry path instead holds the Classic **link key**, and BlueZ stores it as:
+
+```
+/var/lib/bluetooth/<adapter_mac>/<device_mac>/info  →  [LinkKey] Key=
+```
+
+The import script detects a `[LinkKey]` section and patches it (replacing only
+`Key=`, keeping the negotiated `Type`/`PINLength`); otherwise it patches the LE
+sections below:
 
 | BlueZ section | Key | Source value | Conversion |
 |---|---|---|---|
@@ -200,6 +225,15 @@ The import script patches these INI sections inside the `info` file:
 | `[LocalSignatureKey]` | `Key` | `CSRK` (REG_BINARY) | byte array → uppercase hex string |
 
 The import script creates a timestamped backup of the original `info` file before making any changes, so you can always restore the previous state.
+
+**Why the script reloads `btusb`:** editing the `info` file and merely
+restarting `bluetooth` is not enough — the kernel/controller caches link keys
+independently, so on the next reconnect BlueZ serves the *old* key and the
+device rejects it (visible in `btmon` as the stale key on the wire followed by
+a failed re-pair). The script stops bluetooth, patches the file, reloads the
+`btusb` driver to flush that cache, then starts bluetooth so the patched key is
+actually used. If `btusb` is built into your kernel rather than a module, a
+one-time reboot achieves the same thing.
 
 ---
 

@@ -29,6 +29,35 @@ warn() {
     echo "WARNING: $*" >&2
 }
 
+# Stop bluetoothd so it doesn't overwrite the info files we're about to patch.
+stop_bluetooth() {
+    echo "Stopping bluetooth service (so BlueZ doesn't overwrite the edits)..."
+    systemctl stop bluetooth
+}
+
+# Start bluetoothd again after patching.
+#
+# IMPORTANT: a plain `systemctl restart bluetooth` is NOT enough. The kernel /
+# controller caches link keys independently of the on-disk info file, so after
+# an offline edit BlueZ keeps serving the OLD key on reconnect (observed via
+# btmon: the wire carries the stale key and the device rejects it, falling back
+# to a fresh pairing that fails). Reloading the btusb driver clears that cache
+# and forces the patched keys to be reloaded from disk.
+start_bluetooth() {
+    if lsmod 2>/dev/null | grep -q '^btusb'; then
+        echo "Reloading btusb to clear the controller's cached keys..."
+        if ! { modprobe -r btusb && modprobe btusb; } 2>/dev/null; then
+            warn "btusb reload failed; if the device won't reconnect, reboot once."
+        fi
+        sleep 2
+    else
+        warn "btusb is not a loadable module here; if the device won't reconnect, reboot once so the controller reloads the patched key."
+    fi
+    command -v rfkill >/dev/null 2>&1 && rfkill unblock bluetooth 2>/dev/null || true
+    echo "Starting bluetooth service..."
+    systemctl start bluetooth
+}
+
 # Normalise a MAC address to uppercase with colons (AA:BB:CC:DD:EE:FF).
 # Accepts any case with or without colons.
 normalise_mac() {
@@ -174,8 +203,6 @@ patch_section() {
 
     local tmpfile
     tmpfile="$(mktemp "${file}.tmp.XXXXXX")"
-    # Ensure tmpfile is cleaned up on error
-    trap 'rm -f "$tmpfile"' EXIT
 
     # Track which keys we've already written (so we don't duplicate)
     local -a written=()
@@ -260,8 +287,6 @@ patch_section() {
     fi
 
     mv "$tmpfile" "$file"
-    # Remove the EXIT trap now that we've succeeded
-    trap - EXIT
 }
 
 # ---------------------------------------------------------------------------
@@ -289,29 +314,42 @@ process_block() {
     cp "$INFO_FILE" "$backup"
     echo "Backup created:  $backup"
 
-    # Patch [LongTermKey]
-    patch_section "$INFO_FILE" "LongTermKey" \
-        "Key"           "$LTK"      \
-        "Authenticated" "0"         \
-        "EncSize"       "$ENC_SIZE" \
-        "EDiv"          "$EDIV"     \
-        "Rand"          "$ERAND"
-    echo "Patched [LongTermKey]"
+    # Decide which key BlueZ expects based on how this device is bonded.
+    #
+    # BR/EDR (Bluetooth Classic) devices — AirPods and most audio headsets —
+    # bond with a [LinkKey]. For those, the value Windows stores under
+    # ...\BTHPORT\Parameters\Keys\<adapter>\<device> (parsed here as LTK) is the
+    # Classic link key, NOT an LE long-term key. BLE devices bond with a
+    # [LongTermKey] instead. Patching the wrong section silently does nothing.
+    if grep -q '^\[LinkKey\]' "$INFO_FILE"; then
+        # BR/EDR: replace only Key=, keeping the Type/PINLength BlueZ negotiated.
+        patch_section "$INFO_FILE" "LinkKey" "Key" "$LTK"
+        echo "Patched [LinkKey] (BR/EDR Classic link key)"
+    else
+        # BLE long-term key.
+        patch_section "$INFO_FILE" "LongTermKey" \
+            "Key"           "$LTK"      \
+            "Authenticated" "0"         \
+            "EncSize"       "$ENC_SIZE" \
+            "EDiv"          "$EDIV"     \
+            "Rand"          "$ERAND"
+        echo "Patched [LongTermKey]"
 
-    # Patch [IdentityResolvingKey] only when IRK is non-empty
-    if [[ -n "$IRK" ]]; then
-        patch_section "$INFO_FILE" "IdentityResolvingKey" \
-            "Key" "$IRK"
-        echo "Patched [IdentityResolvingKey]"
-    fi
+        # Patch [IdentityResolvingKey] only when IRK is non-empty
+        if [[ -n "$IRK" ]]; then
+            patch_section "$INFO_FILE" "IdentityResolvingKey" \
+                "Key" "$IRK"
+            echo "Patched [IdentityResolvingKey]"
+        fi
 
-    # Patch [LocalSignatureKey] only when CSRK is non-empty
-    if [[ -n "$CSRK" ]]; then
-        patch_section "$INFO_FILE" "LocalSignatureKey" \
-            "Key"           "$CSRK" \
-            "Counter"       "0"     \
-            "Authenticated" "0"
-        echo "Patched [LocalSignatureKey]"
+        # Patch [LocalSignatureKey] only when CSRK is non-empty
+        if [[ -n "$CSRK" ]]; then
+            patch_section "$INFO_FILE" "LocalSignatureKey" \
+                "Key"           "$CSRK" \
+                "Counter"       "0"     \
+                "Authenticated" "0"
+            echo "Patched [LocalSignatureKey]"
+        fi
     fi
 
     echo "Done with $DEVICE_MAC."
@@ -335,6 +373,11 @@ else
     echo ""
     raw_input="$(cat)"
 fi
+
+# Stop bluetoothd before touching the info files, and make sure it comes back
+# up even if a block fails (e.g. device not paired on Linux yet).
+stop_bluetooth
+trap 'start_bluetooth' EXIT
 
 # Split input into blocks delimited by === BT KEYS ... === / === END ===
 # We collect everything between a "=== BT KEYS" line and an "=== END ===" line.
@@ -369,8 +412,9 @@ done <<< "$raw_input"
 [[ $block_count -gt 0 ]] || die "No valid BT key blocks found in the input."
 
 echo ""
-echo "Restarting bluetooth service..."
-systemctl restart bluetooth
+trap - EXIT          # take over the restart explicitly now that patching succeeded
+start_bluetooth
 
 echo ""
 echo "All done. $block_count device(s) updated successfully."
+echo "Take the device out of its case and run:  bluetoothctl connect <DEVICE_MAC>"
